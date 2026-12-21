@@ -441,7 +441,7 @@ const DEFAULT_STATE = {
   points: 0,
   bestStreak: 0,
   soundOn: true,
-  progress: {} // { [conceptId]: { streak: 0..3, mistakes: 0, lastVariant: -1, lastSeen: 0 } }
+  progress: {}
 };
 
 function loadState() {
@@ -504,4 +504,279 @@ const gameScreen = document.getElementById("gameScreen");
 const summaryScreen = document.getElementById("summaryScreen");
 const homeBtn = document.getElementById("homeBtn");
 const soundBtn = document.getElementById("soundBtn");
-const modeBadge = document.getElementById("
+const modeBadge = document.getElementById("modeBadge");
+
+function getRank(pts) {
+  if (pts >= 2000) return "אלוף אודיסיאה 🏆";
+  if (pts >= 1000) return "מאסטר מילולי 👑";
+  if (pts >= 450) return "חוקר מתקדם 🧭";
+  if (pts >= 150) return "אספן מילים 📚";
+  return "חוקר צעיר 🌱";
+}
+
+function updateHomeUI() {
+  const total = typeof CONCEPTS_DB !== "undefined" ? CONCEPTS_DB.length : 0;
+  const mastered = total ? CONCEPTS_DB.filter(c => (state.progress[c.id]?.streak || 0) >= 3).length : 0;
+  const pct = total ? Math.round((mastered / total) * 100) : 0;
+
+  document.getElementById("totalPoints").textContent = state.points;
+  document.getElementById("bestStreak").textContent = state.bestStreak;
+  document.getElementById("masteredCount").textContent = mastered;
+  document.getElementById("rankLabel").textContent = "דרגה: " + getRank(state.points);
+  document.getElementById("poolLabel").textContent = `${mastered} / ${total} (${pct}%)`;
+  document.getElementById("masteryBar").style.width = `${pct}%`;
+  soundBtn.textContent = state.soundOn ? "🔊" : "🔇";
+}
+
+function showScreen(name) {
+  homeScreen.classList.toggle("hidden", name !== "home");
+  gameScreen.classList.toggle("hidden", name !== "game");
+  summaryScreen.classList.toggle("hidden", name !== "summary");
+  homeBtn.classList.toggle("hidden", name === "home");
+  modeBadge.textContent = (name === "game" && isBoss) ? "⚡ אתגר בוס x2" : "🎯 אודיסיאה";
+  modeBadge.classList.toggle("boss-badge", name === "game" && isBoss);
+  if (name === "home") {
+    stopTimer();
+    updateHomeUI();
+  }
+}
+
+function shuffle(arr) {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+function pickVariant(concept) {
+  const p = state.progress[concept.id];
+  const count = concept.variants.length;
+  if (count === 1) return { variant: concept.variants[0], vIndex: 0 };
+
+  let candidates = [];
+  for (let i = 0; i < count; i++) {
+    if (!p || i !== p.lastVariant) candidates.push(i);
+  }
+  const vIndex = candidates[Math.floor(Math.random() * candidates.length)];
+  return { variant: concept.variants[vIndex], vIndex };
+}
+
+function buildRoundQueue(count) {
+  const learning = [];
+  const fresh = [];
+  const mastered = [];
+
+  for (const c of CONCEPTS_DB) {
+    const p = state.progress[c.id];
+    if (!p) fresh.push(c);
+    else if (p.streak < 3) learning.push(c);
+    else mastered.push(c);
+  }
+
+  learning.sort((a, b) => (state.progress[b.id]?.mistakes || 0) - (state.progress[a.id]?.mistakes || 0));
+
+  const pool = [
+    ...learning.slice(0, Math.ceil(count * 0.5)),
+    ...shuffle(fresh),
+    ...shuffle(mastered)
+  ];
+
+  const unique = [];
+  const seen = new Set();
+  for (const c of pool) {
+    if (!seen.has(c.id)) {
+      seen.add(c.id);
+      const { variant, vIndex } = pickVariant(c);
+      unique.push({ concept: c, variant, vIndex });
+    }
+    if (unique.length >= count) break;
+  }
+  return shuffle(unique);
+}
+
+function startRound(bossMode) {
+  if (typeof CONCEPTS_DB === "undefined" || !CONCEPTS_DB.length) {
+    alert("שגיאה: קובץ words.js לא נטען. ודאי שהוא נמצא באותה תיקייה.");
+    return;
+  }
+  isBoss = bossMode;
+  const count = bossMode ? 8 : 10;
+  maxTime = bossMode ? 10 : 20;
+  roundQueue = buildRoundQueue(count);
+  currentIndex = 0;
+  roundScore = 0;
+  roundCorrect = 0;
+  currentStreak = 0;
+  roundBestStreak = 0;
+  missedInRound = [];
+  showScreen("game");
+  renderQuestion();
+}
+
+function stopTimer() {
+  if (timerInterval) {
+    clearInterval(timerInterval);
+    timerInterval = null;
+  }
+}
+
+function startTimer() {
+  stopTimer();
+  timeLeft = maxTime;
+  const bar = document.getElementById("timerBar");
+  const num = document.getElementById("timerNum");
+  bar.style.width = "100%";
+  bar.style.backgroundColor = isBoss ? "#a855f7" : "#38bdf8";
+  num.textContent = Math.ceil(timeLeft);
+
+  timerInterval = setInterval(() => {
+    if (answered) return;
+    timeLeft -= 0.1;
+    const pct = Math.max(0, (timeLeft / maxTime) * 100);
+    bar.style.width = pct + "%";
+    num.textContent = Math.max(0, Math.ceil(timeLeft));
+    if (timeLeft <= 4) bar.style.backgroundColor = "#ef4444";
+    else if (timeLeft <= maxTime * 0.45) bar.style.backgroundColor = "#fbbf24";
+
+    if (timeLeft <= 0) {
+      stopTimer();
+      handleAnswer(-1, true);
+    }
+  }, 100);
+}
+
+function renderQuestion() {
+  answered = false;
+  const item = roundQueue[currentIndex];
+  const v = item.variant;
+  document.getElementById("qCounter").textContent = `שאלה ${currentIndex + 1} מתוך ${roundQueue.length}`;
+  document.getElementById("streakDisplay").textContent = `🔥 רצף: ${currentStreak}`;
+  document.getElementById("qType").textContent = v.type;
+  document.getElementById("qPrompt").textContent = v.prompt;
+  document.getElementById("feedbackBox").classList.remove("show");
+
+  const mapped = v.options.map((txt, idx) => ({ txt, isCorrect: idx === v.answer }));
+  const shuffledOpts = shuffle(mapped);
+
+  const container = document.getElementById("optionsContainer");
+  container.innerHTML = "";
+  shuffledOpts.forEach((opt) => {
+    const btn = document.createElement("button");
+    btn.className = "opt-btn";
+    btn.textContent = opt.txt;
+    btn.dataset.correct = opt.isCorrect ? "1" : "0";
+    btn.onclick = () => {
+      if (answered) return;
+      handleAnswer(opt.isCorrect ? "ok" : "bad", false, btn);
+    };
+    container.appendChild(btn);
+  });
+
+  startTimer();
+}
+
+function handleAnswer(result, isTimeout, clickedBtn = null) {
+  answered = true;
+  stopTimer();
+  const item = roundQueue[currentIndex];
+  const c = item.concept;
+
+  const buttons = document.querySelectorAll(".opt-btn");
+  buttons.forEach(b => {
+    b.disabled = true;
+    if (b.dataset.correct === "1") b.classList.add("correct");
+  });
+
+  const p = state.progress[c.id] || { streak: 0, mistakes: 0, lastVariant: -1, lastSeen: 0 };
+  p.lastVariant = item.vIndex;
+  p.lastSeen = Date.now();
+
+  const fbTitle = document.getElementById("feedbackTitle");
+  const fbText = document.getElementById("feedbackText");
+
+  if (result === "ok") {
+    currentStreak++;
+    roundCorrect++;
+    roundBestStreak = Math.max(roundBestStreak, currentStreak);
+    state.bestStreak = Math.max(state.bestStreak, currentStreak);
+
+    p.streak = Math.min(3, (p.streak || 0) + 1);
+    const mult = isBoss ? 2 : 1;
+    const speedBonus = timeLeft >= maxTime * 0.6 ? 5 : 0;
+    const streakBonus = Math.min(currentStreak * 2, 10);
+    const gained = (10 + speedBonus + streakBonus) * mult;
+    state.points += gained;
+    roundScore += gained;
+
+    playCorrect(currentStreak);
+    fbTitle.style.color = "#22c55e";
+    fbTitle.textContent = `בול! +${gained} נקודות ${p.streak >= 3 ? "• המושג נכבש 🏆" : `(${p.streak}/3 ברצף)`}`;
+  } else {
+    if (clickedBtn) clickedBtn.classList.add("wrong");
+    currentStreak = 0;
+    p.streak = 0;
+    p.mistakes = (p.mistakes || 0) + 1;
+    missedInRound.push(c);
+
+    playWrong();
+    fbTitle.style.color = "#ef4444";
+    fbTitle.textContent = isTimeout ? "נגמר הזמן! המושג יחזור בווריאציה שונה" : "לא מדויק — המושג יחזור בווריאציה שונה לחיזוק";
+  }
+
+  state.progress[c.id] = p;
+  saveState();
+
+  document.getElementById("streakDisplay").textContent = `🔥 רצף: ${currentStreak}`;
+  fbText.textContent = c.note;
+  document.getElementById("feedbackBox").classList.add("show");
+}
+
+function nextQuestion() {
+  currentIndex++;
+  if (currentIndex < roundQueue.length) {
+    renderQuestion();
+  } else {
+    showSummary();
+  }
+}
+
+function showSummary() {
+  showScreen("summary");
+  document.getElementById("summaryTitle").textContent = isBoss ? "אתגר הבוס הושלם! ⚡" : "סבב הושלם! 🎯";
+  document.getElementById("summarySub").textContent =
+     roundCorrect === roundQueue.length ? "מושלם! כל התשובות נכונות!" : "כל הכבוד על ההתמדה, הניקוד שלך נשמר.";
+  document.getElementById("roundScore").textContent = `+${roundScore}`;
+  document.getElementById("roundCorrect").textContent = `${roundCorrect}/${roundQueue.length}`;
+  document.getElementById("roundStreak").textContent = roundBestStreak;
+
+  const missedSec = document.getElementById("missedSection");
+  const missedList = document.getElementById("missedList");
+  if (missedInRound.length > 0) {
+    missedSec.classList.remove("hidden");
+    missedList.innerHTML = missedInRound
+      .map(c => `<li><strong>${c.title}</strong> — ${c.note}</li>`)
+      .join("");
+  } else {
+    missedSec.classList.add("hidden");
+  }
+}
+
+document.getElementById("startNormalBtn").onclick = () => startRound(false);
+document.getElementById("startBossBtn").onclick = () => startRound(true);
+document.getElementById("nextBtn").onclick = nextQuestion;
+document.getElementById("playAgainBtn").onclick = () => startRound(isBoss);
+document.getElementById("backHomeBtn").onclick = () => showScreen("home");
+homeBtn.onclick = () => showScreen("home");
+soundBtn.onclick = () => {
+  state.soundOn = !state.soundOn;
+  saveState();
+  soundBtn.textContent = state.soundOn ? "🔊" : "🔇";
+};
+
+updateHomeUI();
+</script>
+</body>
+</html>
+
