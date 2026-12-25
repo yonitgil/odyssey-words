@@ -105,7 +105,7 @@
       display: grid;
       grid-template-columns: repeat(3, 1fr);
       gap: 10px;
-      margin-bottom: 20px;
+      margin-bottom: 16px;
     }
 
     .stat-box {
@@ -118,6 +118,18 @@
 
     .stat-val { font-size: 20px; font-weight: 800; color: var(--gold); }
     .stat-label { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+    .level-pill {
+      text-align: center;
+      font-size: 13px;
+      color: #d8b4fe;
+      background: rgba(168, 85, 247, 0.12);
+      border: 1px solid rgba(168, 85, 247, 0.3);
+      padding: 8px 12px;
+      border-radius: 12px;
+      margin-bottom: 14px;
+      font-weight: 600;
+    }
 
     .progress-wrap {
       background: rgba(15, 23, 42, 0.7);
@@ -360,6 +372,8 @@
       </div>
     </div>
 
+    <div id="levelBanner" class="level-pill">רמת קושי פעילה: בסיסי ובינוני</div>
+
     <div class="progress-wrap">
       <div class="progress-top">
         <span id="rankLabel">דרגה: חוקר צעיר</span>
@@ -424,7 +438,7 @@
     </div>
 
     <div id="missedSection" class="hidden">
-      <div style="font-size:13px; color:var(--muted); margin-bottom:6px;">מושגים שיחזרו בווריאציה שונה לחיזוק:</div>
+      <div style="font-size:13px; color:var(--muted); margin-bottom:6px;">מושגים שיחזרו בהמשך לחיזוק (אחרי צינון של 2 סבבים):</div>
       <ul id="missedList" class="summary-list"></ul>
     </div>
 
@@ -441,13 +455,21 @@ const DEFAULT_STATE = {
   points: 0,
   bestStreak: 0,
   soundOn: true,
-  progress: {}
+  roundNumber: 0,
+  progress: {} // { [id]: { streak: 0..3, mistakes: 0, lastVariant: -1, lastRound: 0, lastSeen: 0 } }
 };
 
 function loadState() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? { ...DEFAULT_STATE, ...JSON.parse(raw) } : { ...DEFAULT_STATE };
+    if (!raw) return { ...DEFAULT_STATE };
+    const parsed = JSON.parse(raw);
+    return {
+      ...DEFAULT_STATE,
+      ...parsed,
+      roundNumber: parsed.roundNumber || 0,
+      progress: parsed.progress || {}
+    };
   } catch {
     return { ...DEFAULT_STATE };
   }
@@ -514,10 +536,26 @@ function getRank(pts) {
   return "חוקר צעיר 🌱";
 }
 
+function getConceptLevel(c) {
+  return typeof c.level === "number" ? c.level : 1;
+}
+
+// רמת קושי דינמית: נפתחת רמה 3 כשיש שליטה של 60% לפחות ברמות 1-2
+function getUnlockedMaxLevel() {
+  if (typeof CONCEPTS_DB === "undefined" || !CONCEPTS_DB.length) return 2;
+  const basePool = CONCEPTS_DB.filter(c => getConceptLevel(c) <= 2);
+  if (!basePool.length) return 3;
+  const masteredBase = basePool.filter(c => (state.progress[c.id]?.streak || 0) >= 2).length;
+  const ratio = masteredBase / basePool.length;
+  if (ratio >= 0.6 || state.points >= 600) return 3;
+  return 2;
+}
+
 function updateHomeUI() {
   const total = typeof CONCEPTS_DB !== "undefined" ? CONCEPTS_DB.length : 0;
   const mastered = total ? CONCEPTS_DB.filter(c => (state.progress[c.id]?.streak || 0) >= 3).length : 0;
   const pct = total ? Math.round((mastered / total) * 100) : 0;
+  const maxLvl = getUnlockedMaxLevel();
 
   document.getElementById("totalPoints").textContent = state.points;
   document.getElementById("bestStreak").textContent = state.bestStreak;
@@ -525,6 +563,10 @@ function updateHomeUI() {
   document.getElementById("rankLabel").textContent = "דרגה: " + getRank(state.points);
   document.getElementById("poolLabel").textContent = `${mastered} / ${total} (${pct}%)`;
   document.getElementById("masteryBar").style.width = `${pct}%`;
+  document.getElementById("levelBanner").textContent =
+    maxLvl >= 3
+      ? "🔥 רמת קושי פעילה: מתקדם (כולל אנלוגיות והשוואות יחסיות)"
+      : "רמת קושי פעילה: בסיסי ובינוני (שליטה של 60% תפתח רמה מתקדמת)";
   soundBtn.textContent = state.soundOn ? "🔊" : "🔇";
 }
 
@@ -563,37 +605,78 @@ function pickVariant(concept) {
   return { variant: concept.variants[vIndex], vIndex };
 }
 
+// אלגוריתם בחירה חכם:
+// 1. מרווח צינון (Cooldown) של לפחות 2 סבבים למושגים שטועים בהם
+// 2. מקסימום 2–3 מושגים לחיזוק בכל סבב (לא 50%!)
+// 3. העדפה ברורה למושגים חדשים לגמרי
+// 4. מילוי אחרון מתוך מושגים ותיקים (הכי ישנים קודם) אם המאגר קצר
 function buildRoundQueue(count) {
-  const learning = [];
+  const currentRound = state.roundNumber + 1;
+  const maxLvl = getUnlockedMaxLevel();
+  const eligible = CONCEPTS_DB.filter(c => getConceptLevel(c) <= maxLvl);
+  const workingPool = eligible.length >= count ? eligible : CONCEPTS_DB;
+
   const fresh = [];
-  const mastered = [];
+  const reviewDue = [];     // טעות / בלמידה, ועברו לפחות 2 סבבים
+  const reviewCooling = []; // טעות / בלמידה, אבל עדיין בצינון
+  const masteredOld = [];   // בשליטה (3/3), ממוינים לפי הכי ישנים
 
-  for (const c of CONCEPTS_DB) {
+  for (const c of workingPool) {
     const p = state.progress[c.id];
-    if (!p) fresh.push(c);
-    else if (p.streak < 3) learning.push(c);
-    else mastered.push(c);
-  }
-
-  learning.sort((a, b) => (state.progress[b.id]?.mistakes || 0) - (state.progress[a.id]?.mistakes || 0));
-
-  const pool = [
-    ...learning.slice(0, Math.ceil(count * 0.5)),
-    ...shuffle(fresh),
-    ...shuffle(mastered)
-  ];
-
-  const unique = [];
-  const seen = new Set();
-  for (const c of pool) {
-    if (!seen.has(c.id)) {
-      seen.add(c.id);
-      const { variant, vIndex } = pickVariant(c);
-      unique.push({ concept: c, variant, vIndex });
+    if (!p) {
+      fresh.push(c);
+    } else if (p.streak < 3) {
+      const roundsAgo = currentRound - (p.lastRound || 0);
+      if (roundsAgo >= 2) reviewDue.push(c);
+      else reviewCooling.push(c);
+    } else {
+      masteredOld.push(c);
     }
-    if (unique.length >= count) break;
   }
-  return shuffle(unique);
+
+  // מיון: בחיזוק – מי שחיכה יותר סבבים ואז מי שטעו בו יותר
+  reviewDue.sort((a, b) => {
+    const pa = state.progress[a.id];
+    const pb = state.progress[b.id];
+    return (pa.lastRound || 0) - (pb.lastRound || 0) || (pb.mistakes || 0) - (pa.mistakes || 0);
+  });
+
+  // בשליטה – הכי ישנים קודם כדי לא לחזור על מילה מהסבב האחרון
+  masteredOld.sort((a, b) => {
+    const pa = state.progress[a.id];
+    const pb = state.progress[b.id];
+    return (pa.lastRound || 0) - (pb.lastRound || 0);
+  });
+
+  const maxReviews = Math.max(1, Math.min(3, Math.floor(count * 0.25)));
+  const selectedReviews = reviewDue.slice(0, maxReviews);
+
+  const chosen = [];
+  const seen = new Set();
+
+  function addUnique(list, limit = Infinity) {
+    let added = 0;
+    for (const c of list) {
+      if (chosen.length >= count || added >= limit) break;
+      if (!seen.has(c.id)) {
+        seen.add(c.id);
+        chosen.push(c);
+        added++;
+      }
+    }
+  }
+
+  // סדר עדיפויות: מעט חיזוקים מוכנים -> הרוב חדשים -> עוד חיזוקים מוכנים -> מושגים בשליטה הכי ישנים -> רק בסוף מי שבצינון
+  addUnique(selectedReviews);
+  addUnique(shuffle(fresh));
+  addUnique(reviewDue.slice(maxReviews));
+  addUnique(masteredOld);
+  addUnique(reviewCooling);
+
+  return shuffle(chosen).map(c => {
+    const { variant, vIndex } = pickVariant(c);
+    return { concept: c, variant, vIndex };
+  });
 }
 
 function startRound(bossMode) {
@@ -602,6 +685,9 @@ function startRound(bossMode) {
     return;
   }
   isBoss = bossMode;
+  state.roundNumber = (state.roundNumber || 0) + 1;
+  saveState();
+
   const count = bossMode ? 8 : 10;
   maxTime = bossMode ? 10 : 20;
   roundQueue = buildRoundQueue(count);
@@ -689,8 +775,9 @@ function handleAnswer(result, isTimeout, clickedBtn = null) {
     if (b.dataset.correct === "1") b.classList.add("correct");
   });
 
-  const p = state.progress[c.id] || { streak: 0, mistakes: 0, lastVariant: -1, lastSeen: 0 };
+  const p = state.progress[c.id] || { streak: 0, mistakes: 0, lastVariant: -1, lastRound: 0, lastSeen: 0 };
   p.lastVariant = item.vIndex;
+  p.lastRound = state.roundNumber;
   p.lastSeen = Date.now();
 
   const fbTitle = document.getElementById("feedbackTitle");
@@ -722,7 +809,7 @@ function handleAnswer(result, isTimeout, clickedBtn = null) {
 
     playWrong();
     fbTitle.style.color = "#ef4444";
-    fbTitle.textContent = isTimeout ? "נגמר הזמן! המושג יחזור בווריאציה שונה" : "לא מדויק — המושג יחזור בווריאציה שונה לחיזוק";
+    fbTitle.textContent = isTimeout ? "נגמר הזמן! יחזור בווריאציה שונה בהמשך" : "לא מדויק — יחזור בווריאציה שונה בהמשך";
   }
 
   state.progress[c.id] = p;
@@ -746,7 +833,7 @@ function showSummary() {
   showScreen("summary");
   document.getElementById("summaryTitle").textContent = isBoss ? "אתגר הבוס הושלם! ⚡" : "סבב הושלם! 🎯";
   document.getElementById("summarySub").textContent =
-     roundCorrect === roundQueue.length ? "מושלם! כל התשובות נכונות!" : "כל הכבוד על ההתמדה, הניקוד שלך נשמר.";
+    roundCorrect === roundQueue.length ? "מושלם! כל התשובות נכונות!" : "כל הכבוד על ההתמדה, הניקוד שלך נשמר.";
   document.getElementById("roundScore").textContent = `+${roundScore}`;
   document.getElementById("roundCorrect").textContent = `${roundCorrect}/${roundQueue.length}`;
   document.getElementById("roundStreak").textContent = roundBestStreak;
@@ -779,4 +866,3 @@ updateHomeUI();
 </script>
 </body>
 </html>
-
